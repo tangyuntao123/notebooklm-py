@@ -1,10 +1,12 @@
 import os
 import tempfile
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
-from notebooklm import SourceType
+from notebooklm import SourceProcessingError, SourceType
 
 from .conftest import requires_auth
 
@@ -441,6 +443,116 @@ def create_minimal_jpg(path: Path) -> None:
     path.write_bytes(jpg_content)
 
 
+def create_minimal_epub(path: Path) -> None:
+    """Create a minimal valid EPUB 3 file for testing."""
+    mimetype = b"application/epub+zip"
+
+    container_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"""
+
+    content_opf = b"""<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:12345678-1234-1234-1234-123456789abc</dc:identifier>
+    <dc:title>Test EPUB</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="chapter1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+  </manifest>
+  <spine>
+    <itemref idref="chapter1"/>
+  </spine>
+</package>"""
+
+    chapter1_xhtml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter 1</title></head>
+<body>
+<h1>Chapter 1</h1>
+<p>Test EPUB content for NotebookLM upload testing.</p>
+</body>
+</html>"""
+
+    nav_xhtml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Navigation</title></head>
+<body>
+<nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter 1</a></li></ol></nav>
+</body>
+</html>"""
+
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        # mimetype must be first entry and stored uncompressed per EPUB spec
+        zf.writestr("mimetype", mimetype, compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml)
+        zf.writestr("OEBPS/content.opf", content_opf)
+        zf.writestr("OEBPS/chapter1.xhtml", chapter1_xhtml)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml)
+
+    path.write_bytes(buffer.getvalue())
+
+
+async def assert_file_source(
+    client,
+    notebook_id,
+    path,
+    *,
+    expected_kind,
+    mime_type=None,
+    expected_title=None,
+    process=True,
+    timeout=120.0,
+):
+    """Upload ``path``, then assert the client contract and (optionally) processing.
+
+    Splits the two concerns so a failure is attributable (see #1204):
+
+    - **Client contract** (always): ``add_file(wait=False)`` must return a source
+      with an id — and ``expected_title`` when given. A client-side regression (bad
+      MIME routing, malformed/corrupt upload) fails here, distinctly ours.
+    - **Server processing** (``process=True``): wait for READY and assert
+      ``kind == expected_kind``. A terminal ``SourceStatus.ERROR`` fails **loudly**
+      with a triage note (server-side processing failure, not a client regression),
+      chaining the original ``SourceProcessingError`` as the cause.
+    - ``process=False`` (e.g. a dummy media file that can't transcribe):
+      registration-only — assert the initial ``kind == expected_kind`` (usually
+      ``SourceType.UNKNOWN``) without waiting.
+    """
+    source = await client.sources.add_file(notebook_id, path, mime_type=mime_type, wait=False)
+    assert source is not None
+    assert source.id is not None
+    if expected_title is not None:
+        assert source.title == expected_title
+
+    if not process:
+        assert source.kind == expected_kind
+        return source
+
+    try:
+        ready = await client.sources.wait_until_ready(notebook_id, source.id, timeout=timeout)
+    except SourceProcessingError as exc:
+        # Re-raise (not pytest.fail) with ``from exc`` so the original
+        # SourceProcessingError traceback is preserved as the failure cause.
+        raise AssertionError(
+            f"{Path(path).name} reached terminal SourceStatus.ERROR ({exc}). Upload "
+            "and registration succeeded (asserted above), so this is NotebookLM's "
+            "server-side processing failing — verify the service before treating it "
+            "as a client upload/registration regression."
+        ) from exc
+    assert ready.kind == expected_kind
+    return ready
+
+
 @requires_auth
 class TestFileUpload:
     """File upload tests.
@@ -454,21 +566,17 @@ class TestFileUpload:
         """Test uploading a PDF file."""
         test_pdf = tmp_path / "test_upload.pdf"
         create_minimal_pdf(test_pdf)
-
-        # wait=True ensures we get the processed source type
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_pdf,
             mime_type="application/pdf",
-            wait=True,
-            wait_timeout=120,
+            expected_title="test_upload.pdf",
+            expected_kind=SourceType.PDF,
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.title == "test_upload.pdf"
-        assert source.kind == SourceType.PDF
 
     @pytest.mark.asyncio
+    @pytest.mark.impersonate_smoke
     async def test_add_text_file(self, client, temp_notebook):
         """Test uploading a text file."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
@@ -478,16 +586,12 @@ class TestFileUpload:
             temp_path = f.name
 
         try:
-            # wait=True ensures we get the processed source type
-            source = await client.sources.add_file(
+            await assert_file_source(
+                client,
                 temp_notebook.id,
                 temp_path,
-                wait=True,
-                wait_timeout=120,
+                expected_kind=SourceType.PASTED_TEXT,
             )
-            assert source is not None
-            assert source.id is not None
-            assert source.kind == SourceType.PASTED_TEXT
         finally:
             os.unlink(temp_path)
 
@@ -503,109 +607,117 @@ class TestFileUpload:
             temp_path = f.name
 
         try:
-            # wait=True ensures we get the processed source type
-            source = await client.sources.add_file(
+            await assert_file_source(
+                client,
                 temp_notebook.id,
                 temp_path,
                 mime_type="text/markdown",
-                wait=True,
-                wait_timeout=120,
+                expected_kind=SourceType.MARKDOWN,
             )
-            assert source is not None
-            assert source.id is not None
-            assert source.kind == SourceType.MARKDOWN
         finally:
             os.unlink(temp_path)
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(180)
     async def test_add_csv_file(self, client, temp_notebook, tmp_path):
         """Test uploading a CSV file."""
         test_csv = tmp_path / "test_data.csv"
         test_csv.write_text("Header1,Header2\nValue1,Value2")
-
-        # wait=True ensures we get the processed source type
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_csv,
             mime_type="text/csv",
-            wait=True,
-            wait_timeout=120,
+            expected_title="test_data.csv",
+            # Android stages CSV through Drive because the mobile upload
+            # frontend cannot parse it directly. The resulting source remains
+            # Drive-backed after the temporary staging copy is removed.
+            expected_kind=(
+                SourceType.GOOGLE_DRIVE
+                if client.backends["sources"] == "android"
+                else SourceType.CSV
+            ),
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.title == "test_data.csv"
-        assert source.kind == SourceType.CSV
 
     @pytest.mark.asyncio
     async def test_add_mp3_file(self, client, temp_notebook, tmp_path):
-        """Test uploading an MP3 file."""
+        """Test uploading an MP3 file (registration only — a dummy MP3 won't transcribe)."""
         test_mp3 = tmp_path / "test_audio.mp3"
-        # Minimal dummy MP3 content (ID3 header) to pass initial validation
-        # In real E2E, this might fail "processing" step if not valid audio,
-        # but verifies the upload type mapping.
+        # Minimal dummy MP3 (ID3 header): passes initial validation but won't process.
         test_mp3.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\n")
-
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_mp3,
             mime_type="audio/mpeg",
-            wait=False,  # Don't wait for processing as dummy file might fail transcription
+            expected_kind=SourceType.UNKNOWN,  # initial type before processing
+            process=False,
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.kind == SourceType.UNKNOWN  # Initial type before processing
 
     @pytest.mark.asyncio
     async def test_add_mp4_file(self, client, temp_notebook, tmp_path):
-        """Test uploading an MP4 file."""
+        """Test uploading an MP4 file (registration only — a dummy MP4 won't process)."""
         test_mp4 = tmp_path / "test_video.mp4"
-        # Minimal dummy MP4 ftyp atom
+        # Minimal dummy MP4 ftyp atom: passes initial validation but won't process.
         test_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
-
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_mp4,
             mime_type="video/mp4",
-            wait=False,  # Don't wait for processing as dummy file might fail
+            expected_kind=SourceType.UNKNOWN,  # initial type before processing
+            process=False,
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.kind == SourceType.UNKNOWN  # Initial type before processing
 
     @pytest.mark.asyncio
+    @pytest.mark.timeout(180)
     async def test_add_docx_file(self, client, temp_notebook, tmp_path):
         """Test uploading a DOCX file."""
         test_docx = tmp_path / "test_document.docx"
         create_minimal_docx(test_docx)
-
-        # wait=True ensures we get the processed source type
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_docx,
             mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            wait=True,
-            wait_timeout=120,
+            expected_title="test_document.docx",
+            # See the CSV case above: OOXML reaches Android through Drive and
+            # is therefore reported consistently as a Drive-backed source.
+            expected_kind=(
+                SourceType.GOOGLE_DRIVE
+                if client.backends["sources"] == "android"
+                else SourceType.DOCX
+            ),
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.title == "test_document.docx"
-        assert source.kind == SourceType.DOCX
 
     @pytest.mark.asyncio
     async def test_add_jpg_file(self, client, temp_notebook, tmp_path):
         """Test uploading a JPEG image file."""
         test_jpg = tmp_path / "test_image.jpg"
         create_minimal_jpg(test_jpg)
-
-        # wait=True ensures we get the processed source type
-        source = await client.sources.add_file(
+        await assert_file_source(
+            client,
             temp_notebook.id,
             test_jpg,
             mime_type="image/jpeg",
-            wait=True,
-            wait_timeout=120,
+            expected_title="test_image.jpg",
+            expected_kind=SourceType.IMAGE,
         )
-        assert source is not None
-        assert source.id is not None
-        assert source.title == "test_image.jpg"
-        assert source.kind == SourceType.IMAGE
+
+    @pytest.mark.asyncio
+    async def test_add_epub_file(self, client, temp_notebook, tmp_path):
+        """Test uploading an EPUB file.
+
+        EPUB processing intermittently fails server-side (#1204); the helper keeps
+        that failure loud + attributable (not ``xfail``'d) — see ``assert_file_source``.
+        """
+        test_epub = tmp_path / "test_book.epub"
+        create_minimal_epub(test_epub)
+        await assert_file_source(
+            client,
+            temp_notebook.id,
+            test_epub,
+            mime_type="application/epub+zip",
+            expected_title="test_book.epub",
+            expected_kind=SourceType.EPUB,
+        )
